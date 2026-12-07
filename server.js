@@ -11,12 +11,12 @@ app.use(cors());
 app.use(express.json({ limit: '25mb' }));
 
 // Conexión PostgreSQL
+// Conexión PostgreSQL (Neon en la nube o local)
 const pool = new Pool({
-  user: process.env.DB_USER || 'postgres',
-  host: process.env.DB_HOST || 'localhost',
-  database: process.env.DB_NAME || 'educalc_pro_cetis91',
-  password: process.env.DB_PASSWORD ,
-  port: Number(process.env.DB_PORT) || 5432,
+  connectionString: process.env.DATABASE_URL,
+  ssl: {
+    rejectUnauthorized: false,
+  },
 });
 
 // Transporte de correo (Gmail / Nodemailer)
