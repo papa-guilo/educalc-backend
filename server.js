@@ -2,7 +2,6 @@ const express = require('express');
 const cors = require('cors');
 const { Pool } = require('pg');
 const bcrypt = require('bcryptjs');
-const nodemailer = require('nodemailer');
 const xlsx = require('xlsx');
 require('dotenv').config();
 
@@ -18,14 +17,36 @@ const pool = new Pool({
   },
 });
 
-// Transporte de correo (Gmail / Nodemailer)
-const transporter = nodemailer.createTransport({
-  service: 'gmail',
-  auth: {
-    user: process.env.EMAIL_USER,
-    pass: process.env.EMAIL_PASS,
-  },
-});
+// Envío de correos por API HTTPS (Brevo) compatible con Render
+async function enviarCorreo({ to, subject, text }) {
+  if (!process.env.BREVO_API_KEY) {
+    console.warn('Falta BREVO_API_KEY en Render; correo omitido para:', to);
+    return;
+  }
+
+  const resp = await fetch('https://api.brevo.com/v3/smtp/email', {
+    method: 'POST',
+    headers: {
+      'accept': 'application/json',
+      'api-key': process.env.BREVO_API_KEY.trim(),
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      sender: {
+        name: 'EduCalc Pro · CETis 91',
+        email: (process.env.EMAIL_USER || 'soporte.educalcpro91@gmail.com').trim(),
+      },
+      to: [{ email: to }],
+      subject,
+      textContent: text,
+    }),
+  });
+
+  if (!resp.ok) {
+    const detalle = await resp.text();
+    throw new Error(`Brevo error (${resp.status}): ${detalle}`);
+  }
+}
 
 function normalizarTexto(txt) {
   return String(txt || '')
@@ -162,14 +183,11 @@ app.post('/api/portal/login', async (req, res) => {
         [correoLimpio]
       );
 
-      if (process.env.EMAIL_USER && process.env.EMAIL_PASS) {
-        transporter.sendMail({
-          from: `"EduCalc Pro · CETis 91" <${process.env.EMAIL_USER}>`,
-          to: correoLimpio,
-          subject: 'Bienvenido(a) a EduCalc Pro · Consulta Estudiantil CETis 91',
-          text: `Hola,\n\nGracias por usar EduCalc Pro para tus consultas rápidas en el CETis 91. Tu correo ${correoLimpio} ha quedado vinculado para proteger la privacidad de tus calificaciones.`,
-        }).catch(() => {});
-      }
+      enviarCorreo({
+        to: correoLimpio,
+        subject: 'Bienvenido(a) a EduCalc Pro · Consulta Estudiantil CETis 91',
+        text: `Hola,\n\nGracias por usar EduCalc Pro para tus consultas rápidas en el CETis 91. Tu correo ${correoLimpio} ha quedado vinculado para proteger la privacidad de tus calificaciones.`,
+      }).catch((err) => console.error('Aviso correo alumno:', err.message));
     }
 
     return res.json({
@@ -228,18 +246,15 @@ app.post('/api/portal/docente/activar', async (req, res) => {
       [docente.id]
     );
 
-    if (process.env.EMAIL_USER && process.env.EMAIL_PASS) {
-      const listaMateriasTxt = matRes.rows
-        .map((m) => `• ${m.semestre}° ${m.letra} (${m.especialidad}): ${m.materia}`)
-        .join('\n');
+    const listaMateriasTxt = matRes.rows
+      .map((m) => `• ${m.semestre}° ${m.letra} (${m.especialidad}): ${m.materia}`)
+      .join('\n');
 
-      transporter.sendMail({
-        from: `"EduCalc Pro · CETis 91" <${process.env.EMAIL_USER}>`,
-        to: correoLimpio,
-        subject: 'Activación de Cuenta Docente · EduCalc Pro CETis 91',
-        text: `Bienvenido(a) ${docente.nombre_completo}, gracias por usar EduCalc Pro como alternativa de evaluación rápida.\n\nTu contraseña personal ha sido configurada correctamente.\n\nMaterias y grupos asignados:\n${listaMateriasTxt}`,
-      }).catch(() => {});
-    }
+    enviarCorreo({
+      to: correoLimpio,
+      subject: 'Activación de Cuenta Docente · EduCalc Pro CETis 91',
+      text: `Bienvenido(a) ${docente.nombre_completo}, gracias por usar EduCalc Pro como alternativa de evaluación rápida.\n\nTu contraseña personal ha sido configurada correctamente.\n\nMaterias y grupos asignados:\n${listaMateriasTxt}`,
+    }).catch((err) => console.error('Aviso correo activación docente:', err.message));
 
     return res.json({
       usuario: updRes.rows[0],
@@ -617,14 +632,11 @@ app.post('/admin/registrar-titular', async (req, res) => {
       );
     }
 
-    if (process.env.EMAIL_USER && process.env.EMAIL_PASS) {
-      await transporter.sendMail({
-        from: `"EduCalc Pro · Dirección CETis 91" <${process.env.EMAIL_USER}>`,
-        to: emailLimpio,
-        subject: 'Código de Verificación de Administrador · EduCalc Pro CETis 91',
-        text: `Hola ${nombreLimpio},\n\nTu código de verificación de 4 dígitos para activar tu perfil de Administrador es: ${codigo}\n\nRespaldo de contraseña configurada: ${passLimpia}`,
-      });
-    }
+    await enviarCorreo({
+      to: emailLimpio,
+      subject: 'Código de Verificación de Administrador · EduCalc Pro CETis 91',
+      text: `Hola ${nombreLimpio},\n\nTu código de verificación de 4 dígitos para activar tu perfil de Administrador es: ${codigo}\n\nRespaldo de contraseña configurada: ${passLimpia}`,
+    });
 
     return res.json({ ok: true, mensaje: 'Código enviado correctamente.' });
   } catch (err) {
