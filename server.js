@@ -10,7 +10,6 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '25mb' }));
 
-// Conexión PostgreSQL
 // Conexión PostgreSQL (Neon en la nube o local)
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
@@ -471,7 +470,7 @@ app.post('/api/portal/escanear-lista-ia', async (req, res) => {
   try {
     const { imagenBase64, mimeType } = req.body;
     const apiKey = (
-      process.env.GEMINI_API_KEY 
+      process.env.GEMINI_API_KEY
     ).trim();
 
     if (!imagenBase64) {
@@ -545,6 +544,311 @@ app.post('/api/portal/escanear-lista-ia', async (req, res) => {
   } catch (err) {
     console.error('Error en /api/portal/escanear-lista-ia:', err);
     return res.status(500).json({ error: 'Error al analizar la imagen con IA: ' + err.message });
+  }
+});
+
+// ============================================================================
+// 7. RUTAS DEL PANEL ADMINISTRATIVO (/admin/...)
+// ============================================================================
+app.post('/admin/login', async (req, res) => {
+  try {
+    const { email, password } = req.body;
+    const correoLimpio = String(email || '').trim().toLowerCase();
+    const passLimpia = String(password || '').trim();
+
+    const admRes = await pool.query(
+      'SELECT * FROM administradores WHERE LOWER(TRIM(email)) = $1 LIMIT 1',
+      [correoLimpio]
+    );
+
+    if (admRes.rows.length === 0) {
+      return res.status(404).json({ error: 'Administrador no encontrado.' });
+    }
+
+    const admin = admRes.rows[0];
+    const hashGuardado = String(admin.password_hash || '').trim();
+    let valida = false;
+
+    if (hashGuardado.startsWith('$2')) {
+      valida = await bcrypt.compare(passLimpia, hashGuardado);
+    } else {
+      valida = hashGuardado === passLimpia;
+    }
+
+    if (!valida) {
+      return res.status(401).json({ error: 'Contraseña de administrador incorrecta.' });
+    }
+
+    const { password_hash, password_pendiente, ...adminSeguro } = admin;
+    return res.json({ usuario: adminSeguro });
+  } catch (err) {
+    console.error('Error en /admin/login:', err);
+    return res.status(500).json({ error: 'Error interno en /admin/login: ' + err.message });
+  }
+});
+
+app.post('/admin/registrar-titular', async (req, res) => {
+  try {
+    const { nombre, email, password } = req.body;
+    const nombreLimpio = String(nombre || '').trim();
+    const emailLimpio = String(email || '').trim().toLowerCase();
+    const passLimpia = String(password || '').trim();
+
+    if (!nombreLimpio || !emailLimpio || passLimpia.length < 6) {
+      return res.status(400).json({ error: 'Datos incompletos o contraseña menor a 6 caracteres.' });
+    }
+
+    const codigo = String(Math.floor(1000 + Math.random() * 9000));
+    const hash = await bcrypt.hash(passLimpia, 10);
+
+    const admRes = await pool.query('SELECT id FROM administradores ORDER BY id ASC LIMIT 1');
+    if (admRes.rows.length === 0) {
+      await pool.query(
+        `INSERT INTO administradores (nombre_completo, email, password_hash, debe_cambiar_password, codigo_verificacion, email_pendiente, nombre_pendiente, password_pendiente)
+         VALUES ($1, $2, $3, TRUE, $4, $2, $1, $3)`,
+        [nombreLimpio, emailLimpio, hash, codigo]
+      );
+    } else {
+      await pool.query(
+        `UPDATE administradores
+         SET codigo_verificacion = $1, email_pendiente = $2, nombre_pendiente = $3, password_pendiente = $4
+         WHERE id = $5`,
+        [codigo, emailLimpio, nombreLimpio, hash, admRes.rows[0].id]
+      );
+    }
+
+    if (process.env.EMAIL_USER && process.env.EMAIL_PASS) {
+      await transporter.sendMail({
+        from: `"EduCalc Pro · Dirección CETis 91" <${process.env.EMAIL_USER}>`,
+        to: emailLimpio,
+        subject: 'Código de Verificación de Administrador · EduCalc Pro CETis 91',
+        text: `Hola ${nombreLimpio},\n\nTu código de verificación de 4 dígitos para activar tu perfil de Administrador es: ${codigo}\n\nRespaldo de contraseña configurada: ${passLimpia}`,
+      });
+    }
+
+    return res.json({ ok: true, mensaje: 'Código enviado correctamente.' });
+  } catch (err) {
+    console.error('Error en /admin/registrar-titular:', err);
+    return res.status(500).json({ error: 'Error enviando código: ' + err.message });
+  }
+});
+
+app.post('/admin/verificar-codigo', async (req, res) => {
+  try {
+    const { email, codigo } = req.body;
+    const emailLimpio = String(email || '').trim().toLowerCase();
+    const codigoLimpio = String(codigo || '').trim();
+
+    const admRes = await pool.query(
+      'SELECT * FROM administradores WHERE LOWER(TRIM(email_pendiente)) = $1 LIMIT 1',
+      [emailLimpio]
+    );
+
+    if (admRes.rows.length === 0) {
+      return res.status(404).json({ error: 'No hay solicitud pendiente para ese correo.' });
+    }
+
+    const admin = admRes.rows[0];
+    if (String(admin.codigo_verificacion || '').trim() !== codigoLimpio) {
+      return res.status(401).json({ error: 'El código de 4 dígitos es incorrecto.' });
+    }
+
+    const upd = await pool.query(
+      `UPDATE administradores
+       SET nombre_completo = COALESCE(nombre_pendiente, nombre_completo),
+           email = COALESCE(email_pendiente, email),
+           password_hash = COALESCE(password_pendiente, password_hash),
+           debe_cambiar_password = FALSE,
+           codigo_verificacion = NULL,
+           email_pendiente = NULL,
+           nombre_pendiente = NULL,
+           password_pendiente = NULL
+       WHERE id = $1
+       RETURNING id, nombre_completo, email, debe_cambiar_password`,
+      [admin.id]
+    );
+
+    return res.json({ usuario: upd.rows[0] });
+  } catch (err) {
+    console.error('Error en /admin/verificar-codigo:', err);
+    return res.status(500).json({ error: 'Error verificando código: ' + err.message });
+  }
+});
+
+app.get('/admin/docentes', async (req, res) => {
+  try {
+    const docRes = await pool.query('SELECT * FROM docentes ORDER BY id DESC');
+    const matRes = await pool.query(
+      `SELECT m.id, m.docente_id, m.nombre AS materia, g.semestre, g.letra, g.especialidad
+       FROM materias m
+       JOIN grupos g ON g.id = m.grupo_id
+       ORDER BY g.semestre, g.letra, m.nombre`
+    );
+
+    const lista = docRes.rows.map((d) => {
+      const { password_hash, password, ...docenteLimpio } = d;
+      return {
+        ...docenteLimpio,
+        asignaciones: matRes.rows.filter((m) => m.docente_id === d.id),
+      };
+    });
+
+    return res.json(lista);
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/admin/docentes', async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const { nombre, email, asignaciones } = req.body;
+    const nombreLimpio = String(nombre || '').trim();
+    const emailLimpio = String(email || '').trim().toLowerCase();
+    const codigo = String(Math.floor(1000 + Math.random() * 9000));
+
+    await client.query('BEGIN');
+
+    const existe = await client.query('SELECT id FROM docentes WHERE LOWER(TRIM(email)) = $1 LIMIT 1', [emailLimpio]);
+    if (existe.rows.length > 0) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Ya existe un docente registrado con ese correo.' });
+    }
+
+    const insDoc = await client.query(
+      `INSERT INTO docentes (nombre_completo, email, codigo_verificacion, debe_cambiar_password)
+       VALUES ($1, $2, $3, TRUE) RETURNING id`,
+      [nombreLimpio, emailLimpio, codigo]
+    );
+    const docenteId = insDoc.rows[0].id;
+
+    for (const a of (asignaciones || [])) {
+      let grpRes = await client.query(
+        `SELECT id FROM grupos WHERE semestre = $1 AND UPPER(TRIM(letra)) = UPPER(TRIM($2)) AND LOWER(TRIM(especialidad)) = LOWER(TRIM($3)) LIMIT 1`,
+        [a.semestre, a.letra, a.especialidad]
+      );
+      let grupoId;
+      if (grpRes.rows.length === 0) {
+        const insGrp = await client.query(
+          `INSERT INTO grupos (semestre, letra, especialidad) VALUES ($1, UPPER(TRIM($2)), TRIM($3)) RETURNING id`,
+          [a.semestre, a.letra, a.especialidad]
+        );
+        grupoId = insGrp.rows[0].id;
+      } else {
+        grupoId = grpRes.rows[0].id;
+      }
+
+      await client.query(
+        `INSERT INTO materias (docente_id, grupo_id, nombre) VALUES ($1, $2, TRIM($3))`,
+        [docenteId, grupoId, a.materia]
+      );
+    }
+
+    await client.query('COMMIT');
+    return res.json({ id: docenteId, codigo });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    return res.status(500).json({ error: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+app.put('/admin/docentes/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { nombre, email } = req.body;
+    await pool.query(
+      `UPDATE docentes SET nombre_completo = TRIM($1), email = LOWER(TRIM($2)) WHERE id = $3`,
+      [nombre, email, id]
+    );
+    return res.json({ ok: true });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/admin/docentes/:id/materias', async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const { id } = req.params;
+    const { semestre, letra, especialidad, materia } = req.body;
+    await client.query('BEGIN');
+
+    let grpRes = await client.query(
+      `SELECT id FROM grupos WHERE semestre = $1 AND UPPER(TRIM(letra)) = UPPER(TRIM($2)) AND LOWER(TRIM(especialidad)) = LOWER(TRIM($3)) LIMIT 1`,
+      [semestre, letra, especialidad]
+    );
+    let grupoId;
+    if (grpRes.rows.length === 0) {
+      const insGrp = await client.query(
+        `INSERT INTO grupos (semestre, letra, especialidad) VALUES ($1, UPPER(TRIM($2)), TRIM($3)) RETURNING id`,
+        [semestre, letra, especialidad]
+      );
+      grupoId = insGrp.rows[0].id;
+    } else {
+      grupoId = grpRes.rows[0].id;
+    }
+
+    await client.query(
+      `INSERT INTO materias (docente_id, grupo_id, nombre) VALUES ($1, $2, TRIM($3))`,
+      [id, grupoId, materia]
+    );
+
+    await client.query('COMMIT');
+    return res.json({ ok: true });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    return res.status(500).json({ error: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+app.put('/admin/materias/:id', async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const { id } = req.params;
+    const { semestre, letra, especialidad, materia } = req.body;
+    await client.query('BEGIN');
+
+    let grpRes = await client.query(
+      `SELECT id FROM grupos WHERE semestre = $1 AND UPPER(TRIM(letra)) = UPPER(TRIM($2)) AND LOWER(TRIM(especialidad)) = LOWER(TRIM($3)) LIMIT 1`,
+      [semestre, letra, especialidad]
+    );
+    let grupoId;
+    if (grpRes.rows.length === 0) {
+      const insGrp = await client.query(
+        `INSERT INTO grupos (semestre, letra, especialidad) VALUES ($1, UPPER(TRIM($2)), TRIM($3)) RETURNING id`,
+        [semestre, letra, especialidad]
+      );
+      grupoId = insGrp.rows[0].id;
+    } else {
+      grupoId = grpRes.rows[0].id;
+    }
+
+    await client.query(
+      `UPDATE materias SET grupo_id = $1, nombre = TRIM($2) WHERE id = $3`,
+      [grupoId, materia, id]
+    );
+
+    await client.query('COMMIT');
+    return res.json({ ok: true });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    return res.status(500).json({ error: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+app.delete('/admin/materias/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    await pool.query('DELETE FROM materias WHERE id = $1', [id]);
+    return res.json({ ok: true });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
   }
 });
 
